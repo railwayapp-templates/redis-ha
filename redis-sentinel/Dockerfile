@@ -68,4 +68,14 @@ EXPOSE 6379 26379 8080
 HEALTHCHECK --interval=5s --timeout=3s --start-period=30s --retries=3 \
     CMD wget -qO- http://127.0.0.1:8080/health || exit 1
 
+# The image config says which Redis patch it bundles. The platform's
+# vulnerability monitor reads REDIS_VERSION from the config to match CVEs,
+# and not every upstream base sets it: redis:8.2 and later do, redis:8.0 does
+# not, so :8.0 was published with no version in its config at all. CI passes
+# the patch it read from the base's own `redis-server --version` and checks
+# the two agree before publishing. Without the argument (a local build) the
+# base's value is kept. Last on purpose: it changes no earlier layer.
+ARG REDIS_PATCH_VERSION
+ENV REDIS_VERSION=${REDIS_PATCH_VERSION:-${REDIS_VERSION}}
+
 ENTRYPOINT ["redis-wrapper"]
