@@ -107,6 +107,7 @@ Key variables on the Redis nodes (set on Redis-1, referenced by replicas):
 | `HEALTH_API_USERNAME` | `railway` | Username the Basic credential is checked against |
 | `ROLE_SENTINEL_GRACE_SECONDS` | `60` | How long `/role` keeps a Sentinel-confirmed primary advertised while its local Sentinel gives no answer, provided Redis still accepts writes under `min-replicas-to-write`. `0` fails closed on the first unanswered probe (the previous behavior) |
 | `SENTINEL_AUTH` | `true` | Sentinel auth for new clusters, reusing `REDIS_PASSWORD` as the Sentinel password (see Sentinel auth). Set to the literal `false` to always generate an open (no-auth) `sentinel.conf` |
+| `SENTINEL_AUTH_RETROFIT` | unset | Set to the literal `true` to close a preserved open `sentinel.conf` on this boot (see Sentinel auth). Ignored on a first boot, on a conf that already requires auth, and with `SENTINEL_AUTH=false` |
 | `BOOT_ROLE_FROM_SENTINEL_STATE` | `true` | Take the boot role from Sentinel's own `sentinel.conf` instead of `REPLICA_OF`. Set to `false` to pin every boot to the deploy-time topology |
 | `BOOT_ROLE_FROM_PEER_SENTINELS` | `true` | On a first boot (no local Sentinel state), ask the peer Sentinels in `SENTINEL_HOSTS` who the master currently is before trusting `REPLICA_OF`; a replica nobody answers waits for its primary's Redis before starting. Set to `false` to disable the query and the wait |
 | `QUORUM_SYNC_DISABLED` | unset | Set to `1` to stop the watcher that keeps the local Sentinel's quorum at a majority of the known Sentinels |
@@ -135,7 +136,9 @@ New clusters get Sentinel client auth automatically: the first boot that generat
 - Peers refuse with `NOAUTH` → the cluster is already authed → **auth on**, matching.
 - Any peer answers openly → the cluster runs without auth → **auth off**, matching — a scale-up onto an existing unauthenticated cluster stays unauthenticated.
 
-Existing unauthenticated clusters therefore keep working unchanged, restarts and scale-ups included. Upgrading one to auth is a deliberate whole-cluster operation (regenerate every node's `sentinel.conf` in one window); a rolling restart can never converge to auth precisely because each regenerated node matches the still-open majority. `SENTINEL_AUTH=false` is the kill switch: it forces an open first boot regardless of what the peers say.
+Existing unauthenticated clusters therefore keep working unchanged, restarts and scale-ups included, and a plain rolling restart never converges to auth. `SENTINEL_AUTH=false` is the kill switch: it forces an open first boot regardless of what the peers say.
+
+An open cluster is closed one node at a time by restarting each node with `SENTINEL_AUTH_RETROFIT=true`. On that boot the node first tells every peer Sentinel that is still open to present the password (`SENTINEL CONFIG SET sentinel-pass`, which the peer persists), then adds `requirepass`, `sentinel sentinel-pass` and the default user's password to its own preserved conf and starts closed. Open and closed Sentinels exchange votes as long as every one of them presents the password: a closed one requires it and an open one ignores the `AUTH` it is sent. If any peer does not answer, the node leaves its conf alone and stays open until its next marked boot, so a closed Sentinel never sits next to an open one that presents nothing.
 
 ## Health API auth
 

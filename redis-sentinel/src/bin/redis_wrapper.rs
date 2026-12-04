@@ -30,7 +30,7 @@ use redis_sentinel::{
     },
     sentinel_auth,
     sentinel_conf::{conf_requires_auth, generate_sentinel_conf},
-    sync_gate,
+    sentinel_retrofit, sync_gate,
 };
 use std::fs;
 use std::path::Path;
@@ -291,6 +291,9 @@ async fn main() -> Result<()> {
             info!(path = %sentinel_conf_path, "wrote sentinel.conf (first boot)");
             conf_requires_auth(&sentinel_conf)
         } else if config.sentinel_enabled {
+            // A preserved conf keeps its posture, except on a boot the
+            // platform marks to close an open one — see `sentinel_retrofit`.
+            sentinel_retrofit::retrofit_on_marked_boot(&config, &sentinel_conf_path).await;
             info!(path = %sentinel_conf_path, "sentinel.conf exists, preserving");
             fs::read_to_string(&sentinel_conf_path)
                 .map(|existing| conf_requires_auth(&existing))
