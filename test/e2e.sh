@@ -2993,6 +2993,104 @@ t_scale_up_of_authed_cluster_joins_and_votes() {
   ok "$t"
 }
 
+# A cluster that predates Sentinel auth keeps an open Sentinel on every node:
+# the conf is preserved and requirepass cannot be added at runtime. On a boot
+# the platform marks (SENTINEL_AUTH_RETROFIT=true) a node closes its own
+# preserved conf, after telling the peers that are still open to present the
+# password. Converted one node at a time, the cluster must keep electing in
+# the mixed state, where the one open and the one closed Sentinel left after
+# pausing the master BOTH have to vote, and end with every Sentinel refusing
+# credential-less clients.
+sentinel_unauthed_ping() { docker exec "$1" redis-cli -p 26379 PING 2>&1 | head -1; }
+
+retrofit_node() { # retrofit_node PREFIX N  ->  replace node N's container on its volume, marked
+  local p="$1" n="$2" replica_of=""
+  [ "$n" = 1 ] || replica_of="${p}-1:6379"
+  docker rm -f "${p}-${n}" >/dev/null 2>&1
+  start_node "${p}-${n}" "${p}-vol-${n}" /data \
+    -e SENTINEL_HOSTS="${p}-1:26379,${p}-2:26379,${p}-3:26379" \
+    -e REPLICA_OF="$replica_of" -e SENTINEL_AUTH_RETROFIT=true
+}
+
+t_marked_boot_closes_an_open_sentinel() {
+  local t=t_marked_boot_closes_an_open_sentinel n
+  start_ha_trio retro -e SENTINEL_AUTH=false \
+    || { ko "$t" "open trio never became failover-ready" retro-1 retro-2 retro-3; return; }
+  write_key retro-1 rkey rvalue || { ko "$t" "master never accepted the write" retro-1; return; }
+
+  # One replica converts; the other two stay open.
+  retrofit_node retro 2
+  wait_for_log_line retro-2 "sentinel.conf now requires the password" 60 \
+    || { ko "$t" "marked boot did not close the preserved conf" retro-2; return; }
+  sentinel_conf_requires_auth retro-vol-2 \
+    || { ko "$t" "retro-2's conf carries no requirepass after the marked boot" retro-2; return; }
+  wait_for_ping retro-2 || { ko "$t" "retro-2 never came back" retro-2; return; }
+  wait_for_sentinel_peers retro-2 2 \
+    || { ko "$t" "the closed sentinel never saw both open peers" retro-2; return; }
+  case "$(sentinel_unauthed_ping retro-2)" in
+    *NOAUTH*) ;;
+    *) ko "$t" "retro-2's sentinel still answers without a credential" retro-2; return ;;
+  esac
+  for n in retro-1 retro-3; do
+    [ "$(sentinel_unauthed_ping "$n")" = PONG ] \
+      || { ko "$t" "${n} changed posture without a marked boot" "$n"; return; }
+  done
+
+  # Mixed state: with the master paused, the closed retro-2 and the open
+  # retro-3 are the only Sentinels left and the election needs both.
+  wait_for_key retro-2 rkey rvalue || { ko "$t" "retro-2 never resynced" retro-2; return; }
+  for n in retro-2 retro-3; do
+    wait_for_sentinel_slave_view "$n" 2 \
+      || { dump_sentinel_view "$n"; ko "$t" "${n} has no live view of the replicas" "$n"; return; }
+  done
+  local promoted
+  promoted=$(promote_by_pausing retro-1 retro-2 retro-3) || {
+    dump_sentinel_view retro-2 retro-3
+    ko "$t" "no failover while one sentinel was closed and one open" retro-2 retro-3
+    return
+  }
+  note "promoted in the mixed state: ${promoted}"
+  docker unpause retro-1 >/dev/null 2>&1
+
+  # The rest of the roll, each node on a marked boot.
+  for n in 3 1; do
+    retrofit_node retro "$n"
+    wait_for_log_line "retro-${n}" "sentinel.conf now requires the password" 60 \
+      || { ko "$t" "retro-${n} did not close on its marked boot" "retro-${n}"; return; }
+    wait_for_ping "retro-${n}" || { ko "$t" "retro-${n} never came back" "retro-${n}"; return; }
+    wait_for_sentinel_peers "retro-${n}" 2 \
+      || { ko "$t" "retro-${n} lost its peers after closing" "retro-${n}"; return; }
+  done
+  for n in retro-1 retro-2 retro-3; do
+    case "$(docker exec "$n" redis-cli -p 26379 SENTINEL SET mymaster quorum 1 2>&1)" in
+      *NOAUTH*) ;;
+      *) ko "$t" "${n} accepted an unauthenticated SENTINEL SET after the roll" "$n"; return ;;
+    esac
+  done
+
+  # Fully closed: the cluster still fails over and keeps the data.
+  local master=""
+  for n in retro-1 retro-2 retro-3; do [ "$(redis_role "$n")" = master ] && master="$n"; done
+  [ -n "$master" ] || { ko "$t" "no master after the roll" retro-1 retro-2 retro-3; return; }
+  local candidates=()
+  for n in retro-1 retro-2 retro-3; do [ "$n" = "$master" ] || candidates+=("$n"); done
+  for n in "${candidates[@]}"; do
+    wait_for_sentinel_slave_view "$n" 2 \
+      || { dump_sentinel_view "$n"; ko "$t" "${n} has no live view of the replicas" "$n"; return; }
+  done
+  promoted=$(promote_by_pausing "$master" "${candidates[@]}") || {
+    dump_sentinel_view "${candidates[@]}"
+    ko "$t" "no failover once every sentinel was closed" "${candidates[@]}"
+    return
+  }
+  [ "$(rcli "$promoted" GET rkey)" = "rvalue" ] \
+    || { ko "$t" "key lost across the conversion (promoted=${promoted})" "$promoted"; return; }
+
+  docker unpause "$master" >/dev/null 2>&1
+  docker rm -f retro-1 retro-2 retro-3 >/dev/null 2>&1
+  ok "$t"
+}
+
 # Editing REDIS_PASSWORD and redeploying must NOT rotate the password the
 # dataset already runs with. The platform's variable editor warns exactly
 # that ("changes the variable without updating the actual database
@@ -4499,6 +4597,7 @@ ALL_TESTS=(
   t_sentinel_auth_on_by_default_for_fresh_cluster
   t_scale_up_of_unauthed_cluster_stays_unauthed
   t_scale_up_of_authed_cluster_joins_and_votes
+  t_marked_boot_closes_an_open_sentinel
   t_password_variable_edit_does_not_rotate
   t_standalone_variable_edit_rotates_on_redeploy
   t_config_rewrite_rotation_is_honored_on_reboot

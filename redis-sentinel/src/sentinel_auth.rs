@@ -47,11 +47,9 @@
 //!   set [`SENTINEL_AUTH_ENV`]`=false`) and restart.
 //! - Existing unauthenticated clusters stay unauthenticated: their
 //!   preserved confs are never rewritten by the wrapper, and any node they
-//!   scale up posture-matches to open. Upgrading such a cluster to auth is
-//!   a deliberate, whole-cluster operation — regenerate every node's
-//!   sentinel.conf in one maintenance window — not something a rolling
-//!   restart can ever converge to, precisely because each restarted node
-//!   would keep matching the still-open majority.
+//!   scale up posture-matches to open. A plain rolling restart never
+//!   converges to auth; a node closes a preserved conf only on a boot the
+//!   platform marks, see [`crate::sentinel_retrofit`].
 //!
 //! ## Kill switch
 //! [`SENTINEL_AUTH_ENV`] — same convention as [`crate::boot_role::enabled`]:

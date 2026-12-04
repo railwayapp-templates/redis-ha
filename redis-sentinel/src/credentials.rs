@@ -523,7 +523,7 @@ async fn apply(config: &Config, request: Rotation) -> Result<Value> {
 /// carries no `sentinel sentinel-pass` line gets one: Sentinel would fall
 /// back to `requirepass` for outbound auth, but an explicit line is what the
 /// reconcile loop and operators read.
-fn rewrite_sentinel(original: &str, password: &str) -> String {
+pub(crate) fn rewrite_sentinel(original: &str, password: &str) -> String {
     let mut lines = Vec::new();
     let mut requires_auth = false;
     let mut has_sentinel_pass = false;
