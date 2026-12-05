@@ -1,4 +1,8 @@
 ARG REDIS_VERSION=7
+# The server image the wrapper is layered on. `valkey/valkey` builds the Valkey
+# variant: that image ships redis-server, redis-sentinel and redis-cli as
+# symlinks to its own binaries, so the wrapper runs on it unchanged.
+ARG BASE_IMAGE=redis
 
 # ============================================================
 # Rust builder stage
@@ -30,7 +34,7 @@ COPY --from=rust-builder-local-output / /
 # discovery froze the published tag set at 8.4 while HA conversions kept
 # pinning newer minors. The bare tag always tracks upstream's current
 # Debian variant for that minor.
-FROM redis:${REDIS_VERSION}
+FROM ${BASE_IMAGE}:${REDIS_VERSION}
 
 USER root
 
