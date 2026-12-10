@@ -457,12 +457,9 @@ async fn apply(config: &Config, request: Rotation) -> Result<Value> {
                     })
                     .count()
                     + 1;
-                let expected = config
-                    .sentinel_hosts
-                    .split(',')
-                    .filter(|host| !host.trim().is_empty())
-                    .count();
-                if connected >= expected / 2 + 1 && connected >= config.sentinel_quorum as usize {
+                if connected >= sentinel_majority(&config.sentinel_hosts)
+                    && connected >= config.sentinel_quorum as usize
+                {
                     redis::cmd("SENTINEL")
                         .arg("CKQUORUM")
                         .arg(&config.redis_master_name)
@@ -658,60 +655,86 @@ pub fn reconcile_sentinel_boot(data_dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether a live Sentinel and the primary it names both accept `candidate`.
-/// A peer that refuses it, or answers nothing, is skipped.
-async fn cluster_accepts(config: &Config, candidate: &str) -> bool {
-    let probe = async {
-        for peer in config.sentinel_hosts.split(',').map(str::trim) {
-            let url = url::Url::parse(&format!("redis://{peer}"))?;
-            let host = url.host_str().context("missing peer host")?;
-            let client = Client::open(crate::sentinel_query::build_redis_url(
-                host,
-                url.port().unwrap_or(26379),
-                candidate,
-            ))?;
-            let Ok(mut sentinel) = client.get_multiplexed_async_connection().await else {
-                continue;
-            };
-            let Ok(master) = redis::cmd("SENTINEL")
-                .arg("GET-MASTER-ADDR-BY-NAME")
-                .arg(&config.redis_master_name)
-                .query_async::<Vec<String>>(&mut sentinel)
-                .await
-            else {
-                continue;
-            };
-            if master.len() != 2 {
-                continue;
-            }
-            let port = master[1].parse::<u16>()?;
-            // Loopback of another local test node is valid; in production the
-            // learned private address belongs to the current primary.
-            let client = Client::open(crate::sentinel_query::build_redis_url(
-                &master[0], port, candidate,
-            ))?;
-            let Ok(mut data) = client.get_multiplexed_async_connection().await else {
-                continue;
-            };
-            let info: String = redis::cmd("INFO")
-                .arg("replication")
-                .query_async(&mut data)
-                .await?;
-            if info.lines().any(|line| line.trim() == "role:master") {
-                return Ok::<(), anyhow::Error>(());
-            }
-        }
-        anyhow::bail!("no primary accepted candidate")
-    };
-    matches!(
-        tokio::time::timeout(Duration::from_secs(10), probe).await,
-        Ok(Ok(()))
-    )
+/// How many of the Sentinels in `SENTINEL_HOSTS` are most of them.
+fn sentinel_majority(sentinel_hosts: &str) -> usize {
+    sentinel_hosts
+        .split(',')
+        .filter(|host| !host.trim().is_empty())
+        .count()
+        / 2
+        + 1
 }
 
-/// A restarted member can have missed the local adoption step. Authenticate
-/// against a live Sentinel and the primary it names before adopting a staged
-/// or environment password; a manual variable edit alone never wins.
+/// Whether the Sentinel at `peer` and the primary it names both accept
+/// `candidate`.
+async fn peer_accepts(peer: String, master_name: String, candidate: String) -> Result<bool> {
+    let url = url::Url::parse(&format!("redis://{peer}"))?;
+    let host = url.host_str().context("missing peer host")?;
+    let client = Client::open(crate::sentinel_query::build_redis_url(
+        host,
+        url.port().unwrap_or(26379),
+        &candidate,
+    ))?;
+    let mut sentinel = client.get_multiplexed_async_connection().await?;
+    let master: Vec<String> = redis::cmd("SENTINEL")
+        .arg("GET-MASTER-ADDR-BY-NAME")
+        .arg(&master_name)
+        .query_async(&mut sentinel)
+        .await?;
+    if master.len() != 2 {
+        return Ok(false);
+    }
+    // Loopback of another local test node is valid; in production the
+    // learned private address belongs to the current primary.
+    let client = Client::open(crate::sentinel_query::build_redis_url(
+        &master[0],
+        master[1].parse::<u16>()?,
+        &candidate,
+    ))?;
+    let mut data = client.get_multiplexed_async_connection().await?;
+    let info: String = redis::cmd("INFO")
+        .arg("replication")
+        .query_async(&mut data)
+        .await?;
+    Ok(info.lines().any(|line| line.trim() == "role:master"))
+}
+
+/// Whether the cluster runs on `candidate`: most of the Sentinels in
+/// `SENTINEL_HOSTS`, each with the primary it names, accept it. A peer that
+/// refuses it, or answers nothing, does not count.
+///
+/// One Sentinel is not proof. A primary that was down for a rotation comes
+/// back on the previous password with a Sentinel that names itself, and the
+/// members that rotated still carry that password in REDIS_PASSWORD until
+/// their next deploy: to them it would prove the password they left.
+async fn cluster_accepts(config: &Config, candidate: &str) -> bool {
+    let mut probes = tokio::task::JoinSet::new();
+    for peer in config.sentinel_hosts.split(',').map(str::trim) {
+        if peer.is_empty() {
+            continue;
+        }
+        probes.spawn(tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_accepts(
+                peer.to_string(),
+                config.redis_master_name.clone(),
+                candidate.to_string(),
+            ),
+        ));
+    }
+    let mut accepting = 0;
+    while let Some(probe) = probes.join_next().await {
+        if matches!(probe, Ok(Ok(Ok(true)))) {
+            accepting += 1;
+        }
+    }
+    accepting >= sentinel_majority(&config.sentinel_hosts)
+}
+
+/// A restarted member can have missed the local adoption step. Most of the
+/// cluster's Sentinels, and the primary each names, must accept a staged or
+/// environment password before it is adopted; a manual variable edit alone
+/// never wins.
 pub async fn adopt_proven_boot_password(config: &mut Config) -> bool {
     let Some(pin) = persisted_requirepass(&config.data_dir) else {
         return false;
@@ -739,10 +762,11 @@ const RETURNING_MEMBER_INTERVAL: Duration = Duration::from_secs(30);
 /// prove the new password runs on the previous one, cut off from a cluster
 /// that refuses it. Every 30 s, while REDIS_PASSWORD differs from the pin
 /// and no rotation is staged on this volume, ask the cluster whether it
-/// accepts the variable's password; once a live Sentinel and its primary do,
-/// run this node's own member step toward it, the same switch a rotation
-/// makes (data password, masterauth, Sentinel restart, quorum). An edited
-/// variable the cluster refuses changes nothing.
+/// accepts the variable's password; once most of its Sentinels and their
+/// primary do, run this node's own member step toward it, the same switch a
+/// rotation makes (data password, masterauth, Sentinel restart, quorum). An
+/// edited variable the cluster refuses changes nothing, and neither does the
+/// previous password a member that missed the rotation still answers to.
 pub fn spawn_returning_member_adoption() {
     tokio::spawn(async {
         loop {
@@ -790,6 +814,16 @@ pub fn spawn_returning_member_adoption() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sentinel_majority_is_more_than_half_of_the_listed_hosts() {
+        assert_eq!(sentinel_majority("a:1"), 1);
+        assert_eq!(sentinel_majority("a:1,b:1"), 2);
+        assert_eq!(sentinel_majority("a:1,b:1,c:1"), 2);
+        assert_eq!(sentinel_majority("a:1, b:1 ,c:1,d:1,e:1"), 3);
+        // A trailing comma or a blank entry is not a host.
+        assert_eq!(sentinel_majority("a:1,b:1,c:1,, "), 2);
+    }
+
     #[test]
     fn the_pin_speaks_again_once_it_moves_past_the_adopted_password() {
         assert_eq!(adopted_over_pin("old"), None);

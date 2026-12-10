@@ -4445,13 +4445,28 @@ wait_accepts_password() { # wait_accepts_password NODE PORT PASSWORD [timeout]
 #   killed-master  the primary dies without demoting itself (its sentinel.conf
 #                  still names it), the replicas fail over and rotate. Its
 #                  boot must come back as a replica on the first answer.
+#   killed-master-unanswered
+#                  the same, and no peer answers the old primary's boot, so
+#                  it starts as a primary on the previous password.
+#   stale-master   the same, but first the old primary's own container
+#                  starts again, REDIS_PASSWORD still the previous password.
+# The members that rotated still carry the previous password in
+# REDIS_PASSWORD, as they do after every rotation until their next deploy. In
+# the last two modes a primary answers to it again; they must not follow it
+# back.
 run_returning_member_case() { # run_returning_member_case MODE TEST PREFIX
   local mode="$1" t="$2" p="$3"
   local old="$PW" new="rotated-${3}" hosts="${3}-1:26379,${3}-2:26379,${3}-3:26379"
   local nodes=("${p}-1" "${p}-2" "${p}-3")
   local away primary n i role code replica_of=()
-  local live=()
+  local live=() silent=25
   fail() { ko "$t" "$1" "${nodes[@]}"; }
+  went_back() { # a member that rotated accepts the previous password again
+    for n in "${live[@]}"; do
+      accepts_password "$n" 6379 "$old" && { echo "$n"; return 0; }
+    done
+    return 1
+  }
 
   start_ha_trio "$p" || { fail "cluster never became ready"; return; }
   write_key "${p}-1" before kept || { fail "seed write refused"; return; }
@@ -4459,7 +4474,7 @@ run_returning_member_case() { # run_returning_member_case MODE TEST PREFIX
     wait_for_key "$n" before kept || { fail "${n} never synced the seed"; return; }
   done
 
-  if [ "$mode" = killed-master ]; then
+  if [ "$mode" != replica ] && [ "$mode" != peers-paused ]; then
     away="${p}-1"
     live=("${p}-2" "${p}-3")
     docker kill "$away" >/dev/null 2>&1
@@ -4487,13 +4502,44 @@ run_returning_member_case() { # run_returning_member_case MODE TEST PREFIX
   PW="$new" write_key "$primary" during rotated \
     || { fail "write on ${primary} refused after the rotation"; return; }
 
+  if [ "$mode" = stale-master ]; then
+    docker start "$away" >/dev/null 2>&1
+    wait_accepts_password "$away" 6379 "$old" 60 \
+      || { fail "${away} never came back on the previous password"; return; }
+    # Three rounds of the members' 30 s question, with a primary answering
+    # to the previous password the whole time.
+    for i in $(seq 1 18); do
+      n=$(went_back) && { fail "${n} went back to the previous password"; return; }
+      sleep 5
+    done
+    for n in "${live[@]}"; do
+      accepts_password "$n" 6379 "$new" \
+        || { fail "${n} stopped accepting the rotated password"; return; }
+    done
+  fi
+
   docker rm -f "$away" >/dev/null 2>&1
-  [ "$mode" = peers-paused ] && docker pause "${live[@]}" >/dev/null 2>&1
+  # The boot gives the cluster 10 s to prove the new password. 12 s of silence
+  # outlasts that and leaves the members that rotated a whole round of their
+  # own question before the old primary asks its first.
+  [ "$mode" = killed-master-unanswered ] && silent=12
+  case "$mode" in
+    peers-paused|killed-master-unanswered) docker pause "${live[@]}" >/dev/null 2>&1 ;;
+  esac
   start_node "$away" "${away/-/-vol-}" /data -e SENTINEL_HOSTS="$hosts" "${replica_of[@]}" \
     -e REDIS_PASSWORD="$new"
-  if [ "$mode" = peers-paused ]; then
-    sleep 25
-    docker unpause "${live[@]}" >/dev/null 2>&1
+  case "$mode" in
+    peers-paused|killed-master-unanswered)
+      sleep "$silent"
+      docker unpause "${live[@]}" >/dev/null 2>&1
+      ;;
+  esac
+  if [ "$mode" = killed-master-unanswered ]; then
+    for i in $(seq 1 120); do
+      n=$(went_back) && { fail "${n} went back to the previous password"; return; }
+      accepts_password "$away" 6379 "$new" && break
+      sleep 1
+    done
   fi
 
   if [ "$mode" = killed-master ]; then
@@ -4543,6 +4589,12 @@ t_returning_replica_adopts_rotated_password_after_peers_return() {
 }
 t_killed_master_returns_as_replica_on_rotated_password() {
   run_returning_member_case killed-master t_killed_master_returns_as_replica_on_rotated_password rrk
+}
+t_killed_master_unanswered_at_boot_adopts_rotated_password() {
+  run_returning_member_case killed-master-unanswered t_killed_master_unanswered_at_boot_adopts_rotated_password rru
+}
+t_stale_master_does_not_take_rotated_members_back() {
+  run_returning_member_case stale-master t_stale_master_does_not_take_rotated_members_back rrs
 }
 
 ALL_TESTS=(
@@ -4608,6 +4660,8 @@ ALL_TESTS=(
   t_returning_replica_adopts_rotated_password
   t_returning_replica_adopts_rotated_password_after_peers_return
   t_killed_master_returns_as_replica_on_rotated_password
+  t_killed_master_unanswered_at_boot_adopts_rotated_password
+  t_stale_master_does_not_take_rotated_members_back
   t_maxmemory_pressure_keeps_cluster_stable
   t_maxmemory_policy_opt_in_evicts_instead_of_refusing
   t_invalid_maxmemory_policy_boots_on_noeviction
