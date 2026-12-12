@@ -1,4 +1,5 @@
 pub mod atomic_write;
+pub mod bitnami_env;
 pub mod boot_role;
 pub mod config;
 pub mod demote_on_shutdown;

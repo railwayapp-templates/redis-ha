@@ -399,7 +399,13 @@ async fn main() -> Result<()> {
     }
 
     // Spawn Redis
-    let redis_proc = spawn_redis(&config.data_dir, config.redis_port).await?;
+    let redis_proc = spawn_redis(
+        &config.data_dir,
+        config.redis_port,
+        &config.redis_server_args,
+        &telemetry,
+    )
+    .await?;
     rdb_owner::spawn(config.data_dir.clone());
 
     // redis.conf carries `appendonly no` for this boot so the adopted RDB is

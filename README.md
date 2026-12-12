@@ -115,6 +115,31 @@ Key variables on the Redis nodes (set on Redis-1, referenced by replicas):
 | `LINK_HEAL_DISABLED` | unset | Set to `1` to stop the replication-link self-heal watcher |
 | `PEER_HOST_PINS_DISABLED` | unset | Set to `1` to stop the watcher that keeps peer hostnames pinned in `/etc/hosts` so Sentinel never blocks on DNS (see Self-healing). `PEER_HOST_PINS_INTERVAL_SECONDS` (default 3) is the refresh period; `PEER_HOST_PINS_ABSENT_EXPIRY_SECONDS` (default 300) is how long a name the resolver says has no address keeps its last known one |
 | `REPLICA_SYNC_GATE` | `true` | A replica booting with no loadable dataset is stamped `replica-priority 0` — Sentinel never promotes it — until its first full sync completes, when the wrapper lifts the priority back to `100`. Without it a master that dies mid-transfer is replaced by an EMPTY replica and the whole cluster, the returning master included, syncs the empty dataset from it. The gate is persisted as `.sync_gate_pending` on the volume, so a restart before the first sync completes boots gated too; `/role` reports such a node as `promotable:false`. Set to the literal `false` to boot every replica at the default priority |
+| `REDIS_PORT` | `6379` | Port Redis listens on. On a standalone node without it, `REDIS_PORT_NUMBER` applies (see Bitnami variables) |
+| `REDIS_PORT_NUMBER` | unset | Standalone only. The listener port when `REDIS_PORT` is not set; a value that is not a port from 1 to 65535, or that is `HEALTH_PORT`, logs a warning and keeps `6379` |
+| `REDIS_EXTRA_FLAGS` | unset | Standalone only. Extra `redis-server` command-line flags, e.g. `--maxmemory-policy allkeys-lru --save 900 1`. They win over the generated `redis.conf`, except the directives the wrapper manages (see Bitnami variables) |
+| `REDIS_DISABLE_COMMANDS` | unset | Standalone only. Comma-separated commands to remove for every client, e.g. `FLUSHDB,FLUSHALL` (each becomes `rename-command <name> ""`) |
+
+### Bitnami variables
+
+Services moved here from the Bitnami Redis image (`bitnami/redis`, `railwayapp/redis`) keep their variables, and three of them keep their meaning on a **standalone** node (`SENTINEL_ENABLED` unset): `REDIS_PORT_NUMBER`, `REDIS_EXTRA_FLAGS` and `REDIS_DISABLE_COMMANDS`. A service that sets none of them boots exactly as before: same `redis.conf`, same `redis-server <conf>` command line.
+
+- **`REDIS_PORT_NUMBER`** is the listener port when `REDIS_PORT` is not set. `REDIS_PORT` is this image's own variable and keeps winning; Bitnami never read it. A `--port` in `REDIS_EXTRA_FLAGS` outranks `REDIS_PORT_NUMBER`, as the command line did on Bitnami. Whichever wins is the one port the health server and every watcher use.
+- **`REDIS_EXTRA_FLAGS`** is split as Bitnami split it — the first line, on spaces and tabs, with no quoting — and passed to `redis-server` after the config file, so a flag wins over the generated `redis.conf` and over this image's own variable for the same directive (`--maxmemory-policy` over `MAXMEMORY_POLICY`).
+- **`REDIS_DISABLE_COMMANDS`** is split on commas and blanks; each command is removed with `rename-command <name> ""`. That includes commands the wrapper and the platform use: with `CONFIG` disabled a password can only be rotated by editing `REDIS_PASSWORD` and redeploying, and a volume that still holds only an RDB keeps loading it without being moved to AOF.
+
+Flags for directives the wrapper manages are taken out, with one warning naming them, and the other flags still apply:
+
+| Refused in `REDIS_EXTRA_FLAGS` | Why |
+|---|---|
+| `bind`, `requirepass`, `user default ...` | The health server and the watchers reach Redis on `127.0.0.1` with `REDIS_PASSWORD`; the private network needs both address families |
+| `dir`, `dbfilename`, `appendonly`, `appendfilename`, `appenddirname`, `include` | Which dataset a boot loads (AOF, or an RDB to adopt) is decided from the files in the data dir under their default names. A flag that flips AOF, renames a file or includes a file the wrapper never reads would make Redis load a different dataset. Use `DATA_DIR` for the directory |
+| `replicaof`, `slaveof`, `masterauth`, `masteruser`, `replica-announce-ip`, `replica-announce-port` | Replication is Sentinel mode's |
+| `daemonize`, `supervised`, `sentinel` | The wrapper supervises the process it spawned |
+
+A value `redis-server` rejects never stops the database. `redis-server` exits at once over an unknown directive, a bad value or a command name it does not have; the wrapper sees it exit before it listens, logs which variable it is giving up, and starts it again without it — the commands without the flags, then the flags without the commands, then neither. Fix the variable and redeploy to apply it.
+
+In Sentinel mode all three are ignored, with a warning for each one that is set. Every node of a cluster has to run the same configuration, and only the node converted from a standalone service carries these variables: a flag applied there alone stops applying at the first failover, and a port moved there alone leaves the replicas and HAProxy pointing at the old one.
 
 ### Boot role
 
