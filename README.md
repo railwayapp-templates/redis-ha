@@ -139,6 +139,8 @@ Flags for directives the wrapper manages are taken out, with one warning naming 
 
 A value `redis-server` rejects never stops the database. `redis-server` exits at once over an unknown directive, a bad value or a command name it does not have; the wrapper sees it exit before it listens, logs which variable it is giving up, and starts it again without it — the commands without the flags, then the flags without the commands, then neither. Fix the variable and redeploy to apply it.
 
+**`REDIS_AOF_ENABLED=no`** is not a setting here — this image always ends up with AOF on — but it is read once, on a standalone node's first boot on a volume. Bitnami ran such a service with `appendonly no`: it never loaded an `appendonlydir`, whatever an earlier configuration had left on the volume. On that first boot the wrapper therefore renames any `appendonlydir` it finds to `appendonlydir.abandoned-<unix ts>` and loads what a redeploy of the Bitnami image would have loaded: `dump.rdb` when there is one, nothing otherwise. After that the `appendonlydir` is this image's own and the variable is ignored.
+
 In Sentinel mode all three are ignored, with a warning for each one that is set. Every node of a cluster has to run the same configuration, and only the node converted from a standalone service carries these variables: a flag applied there alone stops applying at the first failover, and a port moved there alone leaves the replicas and HAProxy pointing at the old one.
 
 ### Boot role

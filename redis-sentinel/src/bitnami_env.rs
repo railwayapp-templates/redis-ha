@@ -38,6 +38,15 @@
 //! would break the supervisor are taken out before the launch (see
 //! [`SUPERVISOR_OWNED`]); the rest is passed on, and a server that exits
 //! before it listens is started again with less ([`ServerArgs::launch_attempts`]).
+//!
+//! ## `REDIS_AOF_ENABLED`, read once
+//! Bitnami writes the variable straight into its config as `appendonly
+//! <value>` (default `yes`), so a service that ran with `REDIS_AOF_ENABLED=no`
+//! never loaded an `appendonlydir`, whatever sat on its volume. This image
+//! always ends up with AOF on and does not take the variable as a setting;
+//! it reads it for one decision, on its first boot on a volume: whether an
+//! `appendonlydir` found there is the dataset the service was running on
+//! ([`ran_without_aof`], `redis_conf::quarantine_abandoned_aof_dir`).
 
 use std::env;
 use std::sync::Once;
@@ -45,6 +54,7 @@ use std::sync::Once;
 pub const EXTRA_FLAGS_ENV: &str = "REDIS_EXTRA_FLAGS";
 pub const DISABLE_COMMANDS_ENV: &str = "REDIS_DISABLE_COMMANDS";
 pub const PORT_NUMBER_ENV: &str = "REDIS_PORT_NUMBER";
+pub const AOF_ENABLED_ENV: &str = "REDIS_AOF_ENABLED";
 
 const DEFAULT_REDIS_PORT: u16 = 6379;
 
@@ -96,6 +106,20 @@ const SUPERVISOR_OWNED: [&str; 19] = [
     "slaveof",
     "supervised",
 ];
+
+/// Whether the Bitnami image this service came from ran with AOF off.
+///
+/// Only the literal `no` did that: Bitnami hands the value to Redis as
+/// `appendonly <value>`, Redis reads `yes`/`no` whatever the case, and any
+/// other value is a config error the Bitnami container never booted with.
+/// Unset or empty is Bitnami's default, `yes`.
+pub fn ran_without_aof() -> bool {
+    aof_was_off(env::var(AOF_ENABLED_ENV).ok().as_deref())
+}
+
+fn aof_was_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("no"))
+}
 
 /// What the customer's variables add to the `redis-server` command line.
 /// Empty in Sentinel mode and whenever the variables are unset.
@@ -493,6 +517,19 @@ mod tests {
     use super::*;
 
     /// The words `REDIS_EXTRA_FLAGS` puts on the command line, space-joined.
+    #[test]
+    fn only_a_literal_no_means_the_bitnami_image_ran_without_aof() {
+        assert!(aof_was_off(Some("no")));
+        assert!(aof_was_off(Some(" No ")));
+        // Bitnami's default, and what an empty variable falls back to.
+        assert!(!aof_was_off(None));
+        assert!(!aof_was_off(Some("")));
+        assert!(!aof_was_off(Some("yes")));
+        // `appendonly false` is a config error: no Bitnami container ran on it.
+        assert!(!aof_was_off(Some("false")));
+        assert!(!aof_was_off(Some("0")));
+    }
+
     fn passed(raw: &str) -> String {
         parse_extra_flags(raw).args.join(" ")
     }
