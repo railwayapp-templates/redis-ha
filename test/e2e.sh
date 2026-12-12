@@ -3737,6 +3737,101 @@ t_invalid_maxmemory_policy_boots_on_noeviction() {
   ok "$t"
 }
 
+# The three variables carried over from the Bitnami image
+# (redis-sentinel/src/bitnami_env.rs). A standalone service moved onto this
+# image keeps them, and each has to keep meaning what it meant: the listener
+# on REDIS_PORT_NUMBER, the flags of REDIS_EXTRA_FLAGS in effect, the commands
+# of REDIS_DISABLE_COMMANDS gone. `-e REDIS_PORT=` empties the variable
+# start_node always sets — an empty REDIS_PORT is not set, and a set one
+# would win.
+t_bitnami_variables_apply_on_standalone() {
+  local t=t_bitnami_variables_apply_on_standalone n=bn-1 i
+  local p6380=(docker exec "$n" redis-cli -p 6380 -a "$PW" --no-auth-warning)
+  mkvol bn-vol
+  start_node "$n" bn-vol /data -e SENTINEL_ENABLED= -e REDIS_PORT= \
+    -e REDIS_PORT_NUMBER=6380 \
+    -e REDIS_EXTRA_FLAGS="--maxmemory-policy allkeys-lru --databases 4 --dir /tmp --appendonly no" \
+    -e REDIS_DISABLE_COMMANDS="FLUSHDB,FLUSHALL"
+  for i in $(seq 1 60); do
+    "${p6380[@]}" PING 2>/dev/null | grep -q PONG && break
+    sleep 1
+  done
+  "${p6380[@]}" PING 2>/dev/null | grep -q PONG \
+    || { ko "$t" "redis never answered on REDIS_PORT_NUMBER" "$n"; return; }
+  rcli "$n" PING | grep -q PONG \
+    && { ko "$t" "redis still answers on 6379" "$n"; return; }
+  # The supervisor follows the port: /health is a PING through it.
+  [ "$(health_http_code "$n" GET /health)" = "200" ] \
+    || { ko "$t" "health server does not reach redis on the new port" "$n"; return; }
+  [ "$("${p6380[@]}" CONFIG GET maxmemory-policy | tail -1)" = "allkeys-lru" ] \
+    || { ko "$t" "--maxmemory-policy from REDIS_EXTRA_FLAGS is not in effect" "$n"; return; }
+  [ "$("${p6380[@]}" CONFIG GET databases | tail -1)" = "4" ] \
+    || { ko "$t" "--databases from REDIS_EXTRA_FLAGS is not in effect" "$n"; return; }
+  [ "$("${p6380[@]}" SET k v)" = "OK" ] && [ "$("${p6380[@]}" GET k)" = "v" ] \
+    || { ko "$t" "node does not serve writes" "$n"; return; }
+  "${p6380[@]}" FLUSHALL 2>&1 | grep "unknown command" >/dev/null \
+    || { ko "$t" "FLUSHALL from REDIS_DISABLE_COMMANDS is still a command" "$n"; return; }
+  "${p6380[@]}" FLUSHDB 2>&1 | grep "unknown command" >/dev/null \
+    || { ko "$t" "FLUSHDB from REDIS_DISABLE_COMMANDS is still a command" "$n"; return; }
+  # The supervisor's own: where the data lives and which file is its source.
+  [ "$("${p6380[@]}" CONFIG GET dir | tail -1)" = "/data" ] \
+    || { ko "$t" "--dir from REDIS_EXTRA_FLAGS moved the data dir" "$n"; return; }
+  [ "$("${p6380[@]}" CONFIG GET appendonly | tail -1)" = "yes" ] \
+    || { ko "$t" "--appendonly from REDIS_EXTRA_FLAGS turned AOF off" "$n"; return; }
+  docker logs "$n" 2>&1 | grep -F "directives this image manages itself" >/dev/null \
+    || { ko "$t" "refused flags were dropped without the warning that names them" "$n"; return; }
+  docker rm -f "$n" >/dev/null 2>&1
+  ok "$t"
+}
+
+# redis-server exits at once over a value it rejects, and these are values a
+# customer types. The typo'd flag is given up, with a warning; the node comes
+# up, and the commands disabled beside it stay disabled.
+t_rejected_extra_flag_does_not_stop_the_boot() {
+  local t=t_rejected_extra_flag_does_not_stop_the_boot n=bnbad-1
+  mkvol bnbad-vol
+  start_node "$n" bnbad-vol /data -e SENTINEL_ENABLED= \
+    -e REDIS_EXTRA_FLAGS="--maxmemory-policy allkeys-lruu" \
+    -e REDIS_DISABLE_COMMANDS="FLUSHALL"
+  wait_for_ping "$n" \
+    || { ko "$t" "node with a rejected flag never came up" "$n"; return; }
+  [ "$(docker inspect -f '{{.State.Running}}' "$n" 2>/dev/null)" = "true" ] \
+    || { ko "$t" "container exited over a rejected flag" "$n"; return; }
+  docker logs "$n" 2>&1 \
+    | grep -F "Redis did not start with REDIS_DISABLE_COMMANDS and REDIS_EXTRA_FLAGS applied" >/dev/null \
+    || { ko "$t" "fallback happened without the warning that makes it visible" "$n"; return; }
+  [ "$(rcli "$n" CONFIG GET maxmemory-policy | tail -1)" = "noeviction" ] \
+    || { ko "$t" "node is not on the image's own policy after the fallback" "$n"; return; }
+  docker exec "$n" redis-cli -a "$PW" --no-auth-warning FLUSHALL 2>&1 | grep "unknown command" >/dev/null \
+    || { ko "$t" "the rejected flag took the disabled commands down with it" "$n"; return; }
+  [ "$(rcli "$n" SET k v)" = "OK" ] \
+    || { ko "$t" "node does not serve writes after the fallback" "$n"; return; }
+  docker rm -f "$n" >/dev/null 2>&1
+  ok "$t"
+}
+
+# A converted cluster's root still carries the standalone service's
+# variables; its replicas and the edge were stamped without them. With
+# Sentinel on the three are ignored — the node keeps port 6379, the image's
+# policy and every command, as it did before they were read at all.
+t_bitnami_variables_ignored_with_sentinel() {
+  local t=t_bitnami_variables_ignored_with_sentinel n=bnha-1
+  mkvol bnha-vol
+  start_node "$n" bnha-vol /data -e REDIS_PORT= \
+    -e REDIS_PORT_NUMBER=6380 \
+    -e REDIS_EXTRA_FLAGS="--maxmemory-policy allkeys-lru" \
+    -e REDIS_DISABLE_COMMANDS="FLUSHALL"
+  wait_for_role_master "$n" || { ko "$t" "never became master on 6379" "$n"; return; }
+  [ "$(rcli "$n" CONFIG GET maxmemory-policy | tail -1)" = "noeviction" ] \
+    || { ko "$t" "REDIS_EXTRA_FLAGS was applied to a Sentinel node" "$n"; return; }
+  rcli "$n" COMMAND INFO FLUSHALL | grep -i flushall >/dev/null \
+    || { ko "$t" "REDIS_DISABLE_COMMANDS was applied to a Sentinel node" "$n"; return; }
+  [ "$(docker logs "$n" 2>&1 | grep -c "only applies to a standalone Redis")" = "3" ] \
+    || { ko "$t" "expected one warning per ignored variable" "$n"; return; }
+  docker rm -f "$n" >/dev/null 2>&1
+  ok "$t"
+}
+
 # A replica that has not completed its first full sync holds no data, and
 # vanilla Sentinel does not know that: its candidate selection never asks
 # whether a replica finished syncing — a replica mid-transfer reports
@@ -4665,6 +4760,9 @@ ALL_TESTS=(
   t_maxmemory_pressure_keeps_cluster_stable
   t_maxmemory_policy_opt_in_evicts_instead_of_refusing
   t_invalid_maxmemory_policy_boots_on_noeviction
+  t_bitnami_variables_apply_on_standalone
+  t_rejected_extra_flag_does_not_stop_the_boot
+  t_bitnami_variables_ignored_with_sentinel
 )
 
 setup

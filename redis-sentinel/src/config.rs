@@ -1,3 +1,4 @@
+use crate::bitnami_env::{BitnamiEnv, ServerArgs};
 use crate::health_auth::{self, Credential as HealthApiCredential};
 use anyhow::{bail, Result};
 use common::{ConfigExt, RailwayEnv};
@@ -5,7 +6,13 @@ use std::env;
 
 pub struct Config {
     pub redis_password: String,
+    /// The port Redis listens on: `REDIS_PORT`, or on a standalone node the
+    /// Bitnami sources behind it — see `bitnami_env::resolve_redis_port`.
     pub redis_port: u16,
+    /// What `REDIS_EXTRA_FLAGS` and `REDIS_DISABLE_COMMANDS` add to the
+    /// `redis-server` command line on a standalone node (see `bitnami_env`).
+    /// Empty in Sentinel mode and when neither is set.
+    pub redis_server_args: ServerArgs,
     /// Host:port of the master to replicate from. Empty string on the primary node.
     pub replica_of: String,
     /// Seconds of replica ACK silence the split-brain fence tolerates before
@@ -72,9 +79,13 @@ impl Config {
             bail!("SENTINEL_HOSTS is required when SENTINEL_ENABLED=true");
         }
 
+        let health_port = u16::env_parse("HEALTH_PORT", 8080);
+        let bitnami = BitnamiEnv::from_env(sentinel_enabled, health_port);
+
         Ok(Self {
             redis_password,
-            redis_port: u16::env_parse("REDIS_PORT", 6379),
+            redis_port: bitnami.redis_port,
+            redis_server_args: bitnami.server_args,
             replica_of: String::env_or("REPLICA_OF", ""),
             min_replicas_max_lag_secs: u64::env_parse("MIN_REPLICAS_MAX_LAG", 5),
             repl_backlog_size: String::env_or("REPL_BACKLOG_SIZE", "64mb"),
@@ -93,7 +104,7 @@ impl Config {
                 "SENTINEL_MASTER_REBOOT_DOWN_AFTER_MS",
                 10000,
             ),
-            health_port: u16::env_parse("HEALTH_PORT", 8080),
+            health_port,
             health_api_credential: HealthApiCredential::resolve(
                 &String::env_or(health_auth::USERNAME_ENV, health_auth::DEFAULT_USERNAME),
                 &String::env_or(health_auth::PASSWORD_ENV, ""),
@@ -311,6 +322,7 @@ impl Config {
         Self {
             redis_password: "pw".to_string(),
             redis_port: 6379,
+            redis_server_args: ServerArgs::default(),
             replica_of: String::new(),
             min_replicas_max_lag_secs: 5,
             repl_backlog_size: "64mb".to_string(),
@@ -361,6 +373,10 @@ mod tests {
             "SENTINEL_HOSTS",
             "REPLICA_OF",
             "REDIS_PORT",
+            "REDIS_PORT_NUMBER",
+            "REDIS_EXTRA_FLAGS",
+            "REDIS_DISABLE_COMMANDS",
+            "HEALTH_PORT",
             "MAXMEMORY_MB",
             "MAXMEMORY_POLICY",
         ] {
@@ -482,6 +498,79 @@ mod tests {
         env::set_var("REDIS_PASSWORD", "pw");
         let config = Config::from_env().unwrap();
         assert!(!config.sentinel_enabled);
+    }
+
+    // --- from_env: the Bitnami variables (parsing is covered in bitnami_env) ---
+
+    fn set_bitnami_variables() {
+        env::set_var("REDIS_PASSWORD", "pw");
+        env::set_var("REDIS_PORT_NUMBER", "6380");
+        env::set_var(
+            "REDIS_EXTRA_FLAGS",
+            "--maxmemory-policy allkeys-lru --dir /tmp",
+        );
+        env::set_var("REDIS_DISABLE_COMMANDS", "FLUSHDB,FLUSHALL");
+    }
+
+    #[test]
+    fn a_standalone_node_applies_the_bitnami_variables() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_env();
+        set_bitnami_variables();
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.redis_port, 6380);
+        assert_eq!(
+            config.redis_server_args,
+            ServerArgs {
+                disabled_commands: vec!["FLUSHDB".to_string(), "FLUSHALL".to_string()],
+                // `--dir` is the supervisor's and does not pass.
+                extra_flags: vec!["--maxmemory-policy".to_string(), "allkeys-lru".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn a_sentinel_node_ignores_the_bitnami_variables() {
+        // A converted cluster's root still carries the standalone service's
+        // variables; its replicas and the edge never had them.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_env();
+        set_bitnami_variables();
+        env::set_var("SENTINEL_ENABLED", "true");
+        env::set_var("SENTINEL_HOSTS", "redis-1:26379");
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.redis_port, 6379);
+        assert!(config.redis_server_args.is_empty());
+    }
+
+    #[test]
+    fn redis_port_wins_over_the_bitnami_port() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_env();
+        set_bitnami_variables();
+        env::set_var("REDIS_PORT", "7000");
+        assert_eq!(Config::from_env().unwrap().redis_port, 7000);
+    }
+
+    #[test]
+    fn a_port_flag_outranks_redis_port_number_and_leaves_the_command_line() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_env();
+        set_bitnami_variables();
+        env::set_var("REDIS_EXTRA_FLAGS", "--port 6381 --hz 50");
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.redis_port, 6381);
+        assert_eq!(config.redis_server_args.extra_flags, vec!["--hz", "50"]);
+    }
+
+    #[test]
+    fn no_bitnami_variable_leaves_the_port_and_the_command_line_alone() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_env();
+        env::set_var("REDIS_PASSWORD", "pw");
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.redis_port, 6379);
+        assert!(config.redis_server_args.is_empty());
     }
 
     // --- is_primary / initial master host and port: every branch ---

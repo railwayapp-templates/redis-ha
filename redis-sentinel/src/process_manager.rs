@@ -6,6 +6,7 @@
 //! runs first — see that module for why and how — and only then does the
 //! existing `graceful_shutdown` sequence run, unchanged.
 
+use crate::bitnami_env::ServerArgs;
 use crate::demote_on_shutdown::{self, DemoteTarget};
 use crate::rdb_owner;
 use crate::redis_conf::aof_manifest_exists;
@@ -14,20 +15,123 @@ use common::{Telemetry, TelemetryEvent};
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
 use redis::Client;
+use std::process::ExitStatus;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info, warn};
 
-pub async fn spawn_redis(data_dir: &str, _redis_port: u16) -> Result<Child> {
-    let conf = format!("{}/redis.conf", data_dir);
-    info!(conf, "starting redis-server");
+/// How long a launch carrying customer arguments is watched for an early
+/// exit. redis-server opens its listener within a second of starting, before
+/// it loads any data; past this the launch is taken as running.
+const STARTUP_WATCH: Duration = Duration::from_secs(30);
+const STARTUP_POLL: Duration = Duration::from_millis(20);
 
-    Command::new("redis-server")
-        .arg(&conf)
-        .kill_on_drop(false)
-        .spawn()
-        .context("failed to spawn redis-server")
+/// Start redis-server on the generated redis.conf.
+///
+/// With no customer arguments (`server_args` empty — every Sentinel node,
+/// and every standalone node that sets neither `REDIS_EXTRA_FLAGS` nor
+/// `REDIS_DISABLE_COMMANDS`) this is one spawn of `redis-server <conf>`,
+/// nothing watched, as it has always been.
+///
+/// With them, the arguments go after the config file, where redis-server
+/// lets them win over it. They are the customer's words, and redis-server
+/// exits at once over a directive it does not know, a value it cannot parse
+/// or a command it does not have — a typo in a variable would crash-loop the
+/// database. So each launch is watched until Redis listens, and one that
+/// exits first is replaced by the next of `ServerArgs::launch_attempts`,
+/// down to the bare launch. The last attempt is returned unwatched:
+/// whatever it does is `supervise`'s to handle, as before.
+///
+/// "Exited before it listened" is exactly the window redis-server rejects
+/// its configuration in: it parses the config, binds, and only then loads
+/// the dataset. A launch that dies later is not retried — and retrying one
+/// that died in between by a hair would load the same dataset anyway, since
+/// no flag that chooses it is ever passed (`bitnami_env::SUPERVISOR_OWNED`).
+pub async fn spawn_redis(
+    data_dir: &str,
+    redis_port: u16,
+    server_args: &ServerArgs,
+    telemetry: &Telemetry,
+) -> Result<Child> {
+    let conf = format!("{}/redis.conf", data_dir);
+    let mut attempts = server_args.launch_attempts().into_iter().peekable();
+
+    while let Some(attempt) = attempts.next() {
+        if attempt.args.is_empty() {
+            info!(conf, "starting redis-server");
+        } else {
+            // Which variables, never their words: a flag's value can be a
+            // secret (`--user app >password`).
+            info!(conf, applying = attempt.applied, "starting redis-server");
+        }
+        let mut child = Command::new("redis-server")
+            .arg(&conf)
+            .args(&attempt.args)
+            .kill_on_drop(false)
+            .spawn()
+            .context("failed to spawn redis-server")?;
+
+        let Some(next) = attempts.peek() else {
+            return Ok(child);
+        };
+        let Some(status) = exited_before_listening(&mut child, redis_port).await else {
+            return Ok(child);
+        };
+        let fallback = if next.args.is_empty() {
+            "neither variable".to_string()
+        } else {
+            format!("{} only", next.applied)
+        };
+        let error = format!(
+            "Redis did not start with {} applied: redis-server stopped ({}) before it \
+             listened, and its own log lines above name what it rejected. Starting it again \
+             with {} so the database stays up. Fix the variable and redeploy to apply it.",
+            attempt.applied, status, fallback
+        );
+        warn!("{error}");
+        telemetry.send(TelemetryEvent::ComponentError {
+            component: "redis-wrapper".to_string(),
+            error,
+            context: "startup".to_string(),
+        });
+    }
+    unreachable!("launch_attempts always ends with the bare launch")
+}
+
+/// Waits for a just-spawned redis-server to either accept a TCP connection
+/// on its port or exit. `Some(status)` if it exited first; `None` once it
+/// listens, or when it does neither within `STARTUP_WATCH` (still running,
+/// so not a rejected configuration).
+///
+/// A bare TCP connect, not a PING: the listener is up before the dataset
+/// loads, the connect needs no password and no command the customer may have
+/// disabled, and Redis logs nothing for a connection that sends nothing.
+async fn exited_before_listening(child: &mut Child, redis_port: u16) -> Option<ExitStatus> {
+    let deadline = tokio::time::Instant::now() + STARTUP_WATCH;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            // Cannot tell: leave it to `supervise`, which waits on it too.
+            Err(_) => return None,
+        }
+        let connect = tokio::net::TcpStream::connect(("127.0.0.1", redis_port));
+        if matches!(
+            tokio::time::timeout(Duration::from_millis(200), connect).await,
+            Ok(Ok(_))
+        ) {
+            return None;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            warn!(
+                "redis-server neither listened nor exited within {}s of starting; carrying on",
+                STARTUP_WATCH.as_secs()
+            );
+            return None;
+        }
+        tokio::time::sleep(STARTUP_POLL).await;
+    }
 }
 
 /// Parsed slice of `INFO persistence`: (aof enabled, rewrite in progress).
@@ -405,6 +509,44 @@ mod tests {
             aof_status_from_info("# Persistence\r\nloading:0\r\n"),
             (false, false)
         );
+    }
+}
+
+#[cfg(test)]
+mod startup_watch_tests {
+    use super::exited_before_listening;
+    use tokio::process::Command;
+
+    // Stand-ins for redis-server: `sh` exiting at once is a rejected
+    // configuration, `sleep` beside a listener the test owns is a server
+    // that came up.
+
+    #[tokio::test]
+    async fn a_process_that_exits_first_reports_its_status() {
+        // Nothing listens on this port: the only way out is the exit.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut child = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();
+
+        let status = exited_before_listening(&mut child, port)
+            .await
+            .expect("an early exit must be reported");
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_listening_port_ends_the_watch_with_the_process_alive() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+
+        assert!(exited_before_listening(&mut child, port).await.is_none());
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the process must be left running"
+        );
+        child.kill().await.unwrap();
     }
 }
 
