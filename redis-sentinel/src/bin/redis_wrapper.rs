@@ -26,7 +26,8 @@ use redis_sentinel::{
     quorum, rdb_owner,
     redis_conf::{
         boot_password, generate_redis_conf, needs_rdb_to_aof_migration, persisted_requirepass,
-        quarantine_manifestless_aof_dir, quarantine_stale_aof_dir, BootPassword,
+        quarantine_abandoned_aof_dir, quarantine_manifestless_aof_dir, quarantine_stale_aof_dir,
+        BootPassword,
     },
     sentinel_auth,
     sentinel_conf::{conf_requires_auth, generate_sentinel_conf},
@@ -253,6 +254,24 @@ async fn main() -> Result<()> {
     // redis.conf would poison `persisted_requirepass` on the next boot,
     // pinning the node to whatever prefix of the password survived.
     let redis_conf_path = format!("{}/redis.conf", config.data_dir);
+    // Before the decision below reads the volume, and before redis.conf is
+    // written (its absence is what marks a first boot): an appendonlydir the
+    // Bitnami image was told not to use is not this service's dataset. A
+    // standalone node only — a cluster member's first boot answers to the
+    // empty-primary guard above, which has already read the volume.
+    let ran_without_aof =
+        !config.sentinel_enabled && redis_sentinel::bitnami_env::ran_without_aof();
+    match quarantine_abandoned_aof_dir(&config.data_dir, ran_without_aof) {
+        Ok(Some(abandoned)) => tracing::warn!(
+            to = %abandoned.display(),
+            "REDIS_AOF_ENABLED=no: the previous image did not load the appendonlydir on this \
+             volume — moved aside before choosing what to load"
+        ),
+        Ok(None) => {}
+        Err(err) => return Err(err).context(
+            "failed to set aside the AOF the previous image did not use; refusing to start Redis",
+        ),
+    }
     // Decide exactly once, before writing config or moving persistence files.
     // A failed inspection must stop startup rather than guess a data source.
     let adopting_rdb = needs_rdb_to_aof_migration(&config.data_dir)
