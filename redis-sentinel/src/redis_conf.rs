@@ -160,6 +160,43 @@ pub fn quarantine_stale_aof_dir(data_dir: &str) -> std::io::Result<Option<std::p
     rename_aof_dir_aside(data_dir, "superseded")
 }
 
+/// Move aside an `appendonlydir` the previous image left on the volume and
+/// never loaded, on this image's first boot there.
+///
+/// A Bitnami service running `REDIS_AOF_ENABLED=no` has `appendonly no` in
+/// its config: Redis ignores any `appendonlydir` on the volume and loads
+/// `dump.rdb`, or starts empty when it keeps none. This image boots
+/// `appendonly yes`, and Redis then loads a committed AOF over everything
+/// else. `needs_rdb_to_aof_migration` catches that only when a `dump.rdb`
+/// sits beside the AOF and is newer by its margin. A service that persists
+/// nothing has no `dump.rdb` to compare: the first boot after the platform
+/// moved it here loaded an AOF abandoned months earlier — old data served as
+/// current — or, when that AOF no longer parsed, never came up at all
+/// (2026-12-12: an AOF base 265 days old with a bad incr file, redis-server
+/// exiting on every launch, the database down until the deploy was rolled
+/// back).
+///
+/// So on that boot the directory is not a data source, committed or not,
+/// and the boot loads what a redeploy of the previous image would have
+/// loaded. Renamed aside, never deleted.
+///
+/// First boot only, which is what `redis.conf` in the data dir tells: the
+/// wrapper writes it on every boot and Bitnami keeps its own outside the
+/// volume. Once this image has run here the `appendonlydir` is its own, and
+/// the variable — still set on the service — says nothing about it.
+pub fn quarantine_abandoned_aof_dir(
+    data_dir: &str,
+    previous_image_ran_without_aof: bool,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    if !previous_image_ran_without_aof {
+        return Ok(None);
+    }
+    if file_metadata(&std::path::Path::new(data_dir).join("redis.conf"))?.is_some() {
+        return Ok(None);
+    }
+    rename_aof_dir_aside(data_dir, "abandoned")
+}
+
 /// Rename `appendonlydir` to `appendonlydir.<reason>-<unix ts>`, or answer
 /// `None` when there is no such directory. The timestamp keeps repeat boots
 /// from colliding with an earlier quarantine.
@@ -761,6 +798,87 @@ mod tests {
             fs::read(moved.join("appendonly.aof.1.incr.aof")).unwrap(),
             b"orphan"
         );
+    }
+
+    // --- quarantine_abandoned_aof_dir: every branch ---
+
+    fn abandoned(dir: &std::path::Path, ran_without_aof: bool) -> Option<std::path::PathBuf> {
+        quarantine_abandoned_aof_dir(dir.to_str().unwrap(), ran_without_aof).unwrap()
+    }
+
+    #[test]
+    fn an_aof_the_previous_image_ran_without_is_moved_aside_on_first_boot() {
+        let dir = tempdir().unwrap();
+        write_aof_manifest(dir.path());
+        let moved = abandoned(dir.path(), true).expect("should have quarantined");
+        assert!(!dir.path().join("appendonlydir").exists());
+        assert!(moved.join("appendonly.aof.manifest").exists());
+        assert!(moved
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("appendonlydir.abandoned-"));
+        // Nothing persisted beside it: the boot starts empty with AOF on,
+        // as a redeploy of the previous image would have started.
+        assert!(!needs_rdb_to_aof_migration(dir.path().to_str().unwrap()));
+    }
+
+    #[test]
+    fn with_the_abandoned_aof_aside_a_dump_rdb_is_adopted_whatever_its_age() {
+        let dir = tempdir().unwrap();
+        // The RDB first: it is not newer than the AOF by any margin, which
+        // is the shape the freshness rule reads as "trust the AOF".
+        fs::write(dir.path().join("dump.rdb"), b"rdb").unwrap();
+        write_aof_manifest(dir.path());
+        assert!(!needs_rdb_to_aof_migration(dir.path().to_str().unwrap()));
+        assert!(abandoned(dir.path(), true).is_some());
+        assert!(needs_rdb_to_aof_migration(dir.path().to_str().unwrap()));
+    }
+
+    #[test]
+    fn an_aof_the_previous_image_was_running_on_stays() {
+        let dir = tempdir().unwrap();
+        write_aof_manifest(dir.path());
+        assert!(abandoned(dir.path(), false).is_none());
+        assert!(dir
+            .path()
+            .join("appendonlydir/appendonly.aof.manifest")
+            .exists());
+    }
+
+    #[test]
+    fn this_images_own_aof_stays_on_every_later_boot() {
+        // The variable is still set on the service after the move; the
+        // redis.conf the wrapper wrote on its first boot is what says the
+        // appendonlydir is now its own.
+        let dir = tempdir().unwrap();
+        write_aof_manifest(dir.path());
+        fs::write(dir.path().join("redis.conf"), b"appendonly yes\n").unwrap();
+        assert!(abandoned(dir.path(), true).is_none());
+        assert!(dir
+            .path()
+            .join("appendonlydir/appendonly.aof.manifest")
+            .exists());
+    }
+
+    #[test]
+    fn an_uncommitted_aof_dir_is_abandoned_too_and_no_dir_is_nothing_to_move() {
+        let dir = tempdir().unwrap();
+        assert!(abandoned(dir.path(), true).is_none());
+        write_manifestless_aof_dir(dir.path());
+        let moved = abandoned(dir.path(), true).expect("should have quarantined");
+        assert!(moved.join("appendonly.aof.1.incr.aof").exists());
+        assert!(!dir.path().join("appendonlydir").exists());
+    }
+
+    #[test]
+    fn a_redis_conf_that_is_not_a_file_refuses_to_guess() {
+        let dir = tempdir().unwrap();
+        write_aof_manifest(dir.path());
+        fs::create_dir(dir.path().join("redis.conf")).unwrap();
+        assert!(quarantine_abandoned_aof_dir(dir.path().to_str().unwrap(), true).is_err());
+        assert!(dir.path().join("appendonlydir").exists());
     }
 
     // --- quarantine_stale_aof_dir: every branch ---
