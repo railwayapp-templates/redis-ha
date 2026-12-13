@@ -197,6 +197,27 @@ pub fn quarantine_abandoned_aof_dir(
     rename_aof_dir_aside(data_dir, "abandoned")
 }
 
+/// Move aside an `appendonlydir` redis-server has just refused to load, on a
+/// standalone service whose Bitnami image ran with AOF off.
+///
+/// `quarantine_abandoned_aof_dir` covers this image's first boot on a volume.
+/// It cannot cover a volume where a boot already failed: `redis.conf` is on
+/// it, so the next boot is not a first one, the abandoned AOF is loaded
+/// again, and redis-server exits again. Four databases were in that state
+/// after 2026-12-12 — each needed someone to delete a file by hand before
+/// any build of this image could start there.
+///
+/// So the failure itself is the trigger, whatever boot it happens on:
+/// redis-server stopped, `redis-check-aof` confirms the AOF is why, and the
+/// service's own variable says Bitnami never read it. The directory is
+/// renamed aside, never deleted; the caller then exits so the next start
+/// goes through the boot path and loads `dump.rdb` when there is one.
+pub fn quarantine_unloadable_aof_dir(
+    data_dir: &str,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    rename_aof_dir_aside(data_dir, "unloadable")
+}
+
 /// Rename `appendonlydir` to `appendonlydir.<reason>-<unix ts>`, or answer
 /// `None` when there is no such directory. The timestamp keeps repeat boots
 /// from colliding with an earlier quarantine.
@@ -798,6 +819,47 @@ mod tests {
             fs::read(moved.join("appendonly.aof.1.incr.aof")).unwrap(),
             b"orphan"
         );
+    }
+
+    // --- quarantine_unloadable_aof_dir ---
+    #[test]
+    fn unloadable_aof_dir_is_renamed_aside_with_its_files_and_nothing_else_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::create_dir(data.join("appendonlydir")).unwrap();
+        std::fs::write(data.join("appendonlydir/appendonly.aof.manifest"), "m").unwrap();
+        std::fs::write(data.join("dump.rdb"), "rdb").unwrap();
+        // A boot already ran here: unlike the first-boot quarantine, this
+        // one does not care.
+        std::fs::write(data.join("redis.conf"), "conf").unwrap();
+
+        let moved = quarantine_unloadable_aof_dir(data.to_str().unwrap())
+            .unwrap()
+            .expect("the directory is set aside");
+
+        assert!(moved
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("appendonlydir.unloadable-"));
+        assert_eq!(
+            std::fs::read_to_string(moved.join("appendonly.aof.manifest")).unwrap(),
+            "m"
+        );
+        assert!(!data.join("appendonlydir").exists());
+        assert_eq!(
+            std::fs::read_to_string(data.join("dump.rdb")).unwrap(),
+            "rdb"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("redis.conf")).unwrap(),
+            "conf"
+        );
+        // Nothing left to move: a second call is a no-op.
+        assert!(quarantine_unloadable_aof_dir(data.to_str().unwrap())
+            .unwrap()
+            .is_none());
     }
 
     // --- quarantine_abandoned_aof_dir: every branch ---

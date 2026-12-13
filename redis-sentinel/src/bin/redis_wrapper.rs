@@ -22,7 +22,9 @@ use redis_sentinel::{
     config::{data_dir_is_on_volume, Config},
     demote_on_shutdown::DemoteTarget,
     ghost_master, health_server, link_heal, peer_pins,
-    process_manager::{enable_aof_after_rdb_load, spawn_redis, spawn_sentinel, supervise},
+    process_manager::{
+        enable_aof_after_rdb_load, spawn_redis, spawn_sentinel, supervise, watch_until_loaded,
+    },
     quorum, rdb_owner,
     redis_conf::{
         boot_password, generate_redis_conf, needs_rdb_to_aof_migration, persisted_requirepass,
@@ -567,6 +569,11 @@ async fn main() -> Result<()> {
         local_sentinel_password,
     };
 
+    // Only a service Bitnami ran with AOF off can have an `appendonlydir` on
+    // its volume that was never its dataset — see `supervise`.
+    let aof_off_load_watch =
+        ran_without_aof.then(|| watch_until_loaded(config.redis_port, &config.redis_password));
+
     // Block until a process exits, we receive a signal, or a watcher asks
     // for a restart through the boot path.
     supervise(
@@ -575,6 +582,7 @@ async fn main() -> Result<()> {
         demote_target,
         restart_rx,
         config.data_dir.clone(),
+        aof_off_load_watch,
     )
     .await
 }

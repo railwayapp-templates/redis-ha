@@ -9,13 +9,15 @@
 use crate::bitnami_env::ServerArgs;
 use crate::demote_on_shutdown::{self, DemoteTarget};
 use crate::rdb_owner;
-use crate::redis_conf::aof_manifest_exists;
+use crate::redis_conf::{aof_manifest_exists, quarantine_unloadable_aof_dir};
 use anyhow::{Context, Result};
 use common::{Telemetry, TelemetryEvent};
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
 use redis::Client;
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{signal, SignalKind};
@@ -26,6 +28,12 @@ use tracing::{error, info, warn};
 /// it loads any data; past this the launch is taken as running.
 const STARTUP_WATCH: Duration = Duration::from_secs(30);
 const STARTUP_POLL: Duration = Duration::from_millis(20);
+
+/// How long `redis-check-aof` may read before the wrapper stops waiting for
+/// its verdict. The container is already on its way out when it is asked.
+const AOF_CHECK_LIMIT: Duration = Duration::from_secs(300);
+/// How often [`watch_until_loaded`] asks redis-server whether it answers yet.
+const LOAD_POLL: Duration = Duration::from_millis(100);
 
 /// Start redis-server on the generated redis.conf.
 ///
@@ -337,6 +345,7 @@ pub async fn supervise(
     demote_target: DemoteTarget,
     mut restart_rx: tokio::sync::mpsc::Receiver<String>,
     data_dir: String,
+    aof_off_load_watch: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -363,9 +372,13 @@ pub async fn supervise(
                 }
             }
             status = redis.wait() => {
-                match status {
+                match &status {
                     Ok(s) => error!(code = s.code(), "redis-server exited unexpectedly"),
                     Err(e) => error!(error = %e, "redis-server wait error"),
+                }
+                if let (Some(loaded), Ok(exit)) = (&aof_off_load_watch, &status) {
+                    let loaded = loaded.load(Ordering::SeqCst);
+                    set_aside_unloadable_aof(&data_dir, exit.code(), loaded).await;
                 }
                 own_rdb_after_redis_exit(&data_dir);
                 // Kill sentinel before exiting
@@ -458,6 +471,109 @@ async fn graceful_shutdown(
     own_rdb_after_redis_exit(data_dir);
 }
 
+/// Flips to `true` the first time redis-server answers a command in this
+/// run: from then on its dataset is loaded, and an exit is not a load failure.
+/// Redis listens before it loads and answers -LOADING until it is done, so a
+/// connection alone proves nothing.
+pub fn watch_until_loaded(port: u16, password: &str) -> Arc<AtomicBool> {
+    let loaded = Arc::new(AtomicBool::new(false));
+    let url = crate::sentinel_query::build_redis_url("127.0.0.1", port, password);
+    let flag = loaded.clone();
+    tokio::spawn(async move {
+        let Ok(client) = Client::open(crate::credentials::active_url(url)) else {
+            return;
+        };
+        loop {
+            let answered = async {
+                let mut conn = client.get_multiplexed_async_connection().await?;
+                redis::cmd("DBSIZE").query_async::<i64>(&mut conn).await
+            }
+            .await;
+            if answered.is_ok() {
+                flag.store(true, Ordering::SeqCst);
+                return;
+            }
+            tokio::time::sleep(LOAD_POLL).await;
+        }
+    });
+    loaded
+}
+
+/// redis-server stopped on a node whose Bitnami image ran with AOF off
+/// (`bitnami_env::ran_without_aof`, standalone only), before it ever answered
+/// a command (`loaded`, from [`watch_until_loaded`]). If the
+/// `appendonlydir` on the volume is why, set it aside so the restart that
+/// follows this exit comes up on what Bitnami would have loaded — see
+/// `redis_conf::quarantine_unloadable_aof_dir`.
+///
+/// "Is why" takes every part of [`aof_stopped_redis`]: redis-server exits 1
+/// on a dataset it cannot load (a signal, an OOM kill or a clean stop is not
+/// that), it did so before its load finished, and `redis-check-aof` on the
+/// manifest then says the same of the files. None alone is enough — the
+/// checker also rejects a truncated tail that redis-server loads, so an exit
+/// at runtime must never be judged by it, and redis-server exits 1 for other
+/// reasons.
+async fn set_aside_unloadable_aof(data_dir: &str, exit_code: Option<i32>, loaded: bool) {
+    let manifest_exists = aof_manifest_exists(data_dir);
+    let check_passed = if exit_code == Some(1) && !loaded && manifest_exists {
+        aof_check_passes(data_dir).await
+    } else {
+        None
+    };
+    if !aof_stopped_redis(exit_code, loaded, manifest_exists, check_passed) {
+        return;
+    }
+    match quarantine_unloadable_aof_dir(data_dir) {
+        Ok(Some(aside)) => warn!(
+            to = %aside.display(),
+            "REDIS_AOF_ENABLED=no and redis-server could not load the appendonlydir on this \
+             volume — moved aside; the restart loads what the previous image would have"
+        ),
+        Ok(None) => {}
+        Err(err) => error!(
+            error = %err,
+            "could not move the unloadable appendonlydir aside; the restart will fail the same way"
+        ),
+    }
+}
+
+/// Whether redis-server's exit is the AOF's doing. `check_passed` is
+/// `redis-check-aof`'s verdict, `None` when it could not be asked.
+fn aof_stopped_redis(
+    exit_code: Option<i32>,
+    loaded: bool,
+    manifest_exists: bool,
+    check_passed: Option<bool>,
+) -> bool {
+    exit_code == Some(1) && !loaded && manifest_exists && check_passed == Some(false)
+}
+
+/// `redis-check-aof` on the volume's manifest: `Some(true)` valid,
+/// `Some(false)` not, `None` when the checker did not run to a verdict
+/// (missing binary, killed, or still reading after `AOF_CHECK_LIMIT`).
+/// Read-only: never `--fix`.
+async fn aof_check_passes(data_dir: &str) -> Option<bool> {
+    let manifest = format!("{}/appendonlydir/appendonly.aof.manifest", data_dir);
+    let check = Command::new("redis-check-aof")
+        .arg(&manifest)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(AOF_CHECK_LIMIT, check).await {
+        Ok(Ok(status)) => status.code().map(|code| code == 0),
+        Ok(Err(err)) => {
+            warn!(error = %err, "could not run redis-check-aof; leaving the appendonlydir as it is");
+            None
+        }
+        Err(_) => {
+            warn!("redis-check-aof did not finish in time; leaving the appendonlydir as it is");
+            None
+        }
+    }
+}
+
 /// redis-server has exited under this supervisor: whatever `dump.rdb` is on
 /// the volume now, it wrote (or it predates this run and was already
 /// accounted for at boot). Record it so the next boot trusts the AOF beside
@@ -474,7 +590,28 @@ fn own_rdb_after_redis_exit(data_dir: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::aof_status_from_info;
+    use super::{aof_status_from_info, aof_stopped_redis};
+
+    // The AOF is set aside only when redis-server exited 1 over a manifest
+    // that is there and the checker rejected: each of the three, alone or in
+    // pairs, leaves the volume as it is.
+    #[test]
+    fn aof_stopped_redis_takes_exit_one_before_the_load_a_manifest_and_a_failed_check() {
+        assert!(aof_stopped_redis(Some(1), false, true, Some(false)));
+
+        // The checker passed, could not be asked, or was never needed.
+        assert!(!aof_stopped_redis(Some(1), false, true, Some(true)));
+        assert!(!aof_stopped_redis(Some(1), false, true, None));
+        // Redis had loaded this AOF and was serving: the exit came later, and
+        // the checker rejects a torn tail the next boot loads.
+        assert!(!aof_stopped_redis(Some(1), true, true, Some(false)));
+        // No manifest: nothing redis-server could have refused to load.
+        assert!(!aof_stopped_redis(Some(1), false, false, Some(false)));
+        // A clean stop, another exit code, a signal (OOM kill).
+        assert!(!aof_stopped_redis(Some(0), false, true, Some(false)));
+        assert!(!aof_stopped_redis(Some(2), false, true, Some(false)));
+        assert!(!aof_stopped_redis(None, false, true, Some(false)));
+    }
 
     // Real `INFO persistence` lines are CRLF-terminated; keep that in the
     // samples so the parser is tested against what Redis actually sends.
