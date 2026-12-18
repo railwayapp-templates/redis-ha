@@ -86,6 +86,7 @@ discovered from Docker Hub on every run; `REDIS_SUPPORTED_MAJORS` in
 - Renders `haproxy.cfg` from `REDIS_NODES` env var at startup
 - Routes `:6379` to the backend reporting `role:master`
 - Exposes HAProxy stats at `:8404/stats`
+- Answers `GET :8404/primary` with 200 while the write backend has a server up and 503 while it has none: whether the cluster has a primary, as a client connecting through the proxy sees it
 
 ## Environment variables
 
