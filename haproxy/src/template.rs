@@ -73,6 +73,11 @@ listen stats
     stats enable
     stats uri /stats
     stats refresh 10s
+    # Does the cluster have a primary? 200 while the write backend has a
+    # server up, 503 while it has none. It is the proxy's own routing
+    # decision, so it says what a client connecting through here gets.
+    monitor-uri /primary
+    monitor fail if {{ nbsrv(redis_primary_backend) lt 1 }}
     # This proxy's own traffic is not worth logging: the in-container
     # monitoring loop scrapes /stats every few seconds and each scrape opens
     # two connections, so inheriting `log global` here produced ~1.4k
@@ -169,6 +174,20 @@ mod tests {
 
         assert!(conf.contains("defaults\n    log global"));
         assert!(!section(&conf, "frontend redis_writes").contains("no log"));
+    }
+
+    /// `/primary` answers from the write backend's own server count, on the
+    /// stats port, so it can never disagree with where writes are routed.
+    #[test]
+    fn primary_route_follows_the_write_backend() {
+        let config = config_for_tests();
+        let nodes = crate::nodes::parse_nodes(&config.redis_nodes).unwrap();
+        let conf = generate_config(&config, &nodes);
+
+        let stats = section(&conf, "listen stats");
+        assert!(stats.contains("monitor-uri /primary"));
+        assert!(stats.contains("monitor fail if { nbsrv(redis_primary_backend) lt 1 }"));
+        assert!(conf.contains("\nbackend redis_primary_backend\n"));
     }
 
     /// The read frontend is gone for good: per-connection TCP balancing gave
